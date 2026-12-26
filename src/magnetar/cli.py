@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
+from magnetar._delivery import staged
 from magnetar.physics import Overrides, telemetry
 from magnetar.presets import PRESET_ORDER, list_presets
 from magnetar.renderer import render_demo_gif, render_frame, render_proof_sheet
@@ -73,7 +74,13 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    try:
+        return _run(args, parser)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
+
+def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.command == "list":
         for spec in list_presets():
             print(f"{spec.preset_id:22s}  {spec.title:28s}  {spec.subtitle}")
@@ -91,30 +98,24 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.width <= 0 or args.height <= 0:
             parser.error("frame dimensions must be positive")
-        if args.json:
-            png, sidecar = Path(args.out), Path(args.json)
-            if png.resolve() == sidecar.resolve() or (
-                png.exists() and sidecar.exists() and png.samefile(sidecar)
-            ):
-                parser.error("--out and --json need distinct paths")
-        img = render_frame(
-            args.preset, phase=args.phase, width=args.width, height=args.height, overrides=ov
-        )
         out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        img.save(out, format="PNG")
+        report = Path(args.json) if args.json else None
+        with staged(out, report) as files:
+            img = render_frame(
+                args.preset, phase=args.phase, width=args.width, height=args.height, overrides=ov
+            )
+            img.save(files[out], format="PNG")
+            if report is not None:
+                files[report].write_text(payload + "\n", encoding="utf-8")
         print(f"wrote {out}")
-        if args.json:
-            jp = Path(args.json)
-            jp.parent.mkdir(parents=True, exist_ok=True)
-            jp.write_text(payload + "\n", encoding="utf-8")
-            print(f"wrote {jp}")
+        if report is not None:
+            print(f"wrote {report}")
         return 0
 
     if args.command == "sheet":
         out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        render_proof_sheet(args.width, args.height).save(out)
+        with staged(out) as files:
+            render_proof_sheet(args.width, args.height).save(files[out])
         print(f"wrote {out}")
         return 0
 

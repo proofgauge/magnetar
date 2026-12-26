@@ -132,3 +132,18 @@ Playwright is only needed for this test.
 ```sh
 node tests/check-studio.cjs "$STUDIO_URL"
 ```
+
+## Saving images and reports
+
+Use separate filenames for the image and its optional JSON report. The CLI checks
+both destinations before drawing. It rejects directories, links and overlapping
+paths. It creates missing parent directories and writes temporary files beside
+each destination. An interrupted image write leaves the previous file intact.
+
+With both outputs enabled, the CLI publishes the report last. If that replacement
+fails, it tries to restore the previous image or remove the new one. A failed
+restore leaves the backup at the path shown in the error. Allow space for the
+new files and a copy of the existing image. The two replacements are separate
+filesystem operations. Avoid concurrent writers. A power loss can interrupt the pair.
+
+Run the focused checks with `python -m pytest -q tests/test_render_delivery.py`.
