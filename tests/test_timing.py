@@ -98,7 +98,8 @@ def test_matching_json_across_cli_and_studio(tmp_path, capsys):
             for bad in ("phase=nan", "glitch=invalid", "period=inf"):
                 with pytest.raises(HTTPError) as exc:
                     urlopen(base + "analyze?" + bad)
-                assert exc.value.code == 400
+                with exc.value as response:
+                    assert response.code == 400
         finally:
             server.shutdown()
             t.join()

@@ -119,9 +119,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "demo":
-        out = render_demo_gif(
-            args.out, width=args.width, height=args.height, fps=args.fps, seconds=args.seconds
-        )
+        try:
+            out = render_demo_gif(
+                args.out, width=args.width, height=args.height, fps=args.fps, seconds=args.seconds
+            )
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
         print(f"wrote {out}")
         return 0
 

@@ -47,6 +47,23 @@ magnetar studio --port 8765                             # local dark-mode web UI
 
 Overrides for `render` / `analyze`: `--period` (ms), `--alpha` (deg), `--zeta` (deg), `--glitch` (delta nu / nu), `--phase`.
 
+### Check the animation clock
+
+```bash
+magnetar demo --width 480 --height 270 --seconds 1 --fps 24 --out build/loop.gif
+python -m pytest tests/test_gif_clock.py
+```
+
+The one-second example encodes 24 frames with a mix of 40 and 50 ms
+delays. The GIF clock ticks in 10 ms units. Rounding cumulative timestamps
+keeps each loop within half a tick of the requested duration. Use 1–100 fps.
+Some viewers extend very short delays. For short previews with fewer than
+six frames, only the first presets are included. Every preset starts at
+phase zero and samples its own normalized timeline.
+
+Frames are written one at a time with their own palettes. A failed render
+leaves an existing GIF intact. Keep room for the new loop alongside it.
+
 ## Reproduce a timing experiment
 
 Try a synthetic 1 ms initial period with the magnetic field of the SGR preset.

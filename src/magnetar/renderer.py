@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import GifImagePlugin, Image, ImageDraw, ImageFilter, ImageFont
 
 from magnetar.physics import (
     Overrides,
@@ -573,7 +574,7 @@ def render_panel(
     badge_font = _font("monobold", int(fs * 0.9))
     badge = spec.badge if model.period_s == spec.period_s else "CUSTOM PERIOD"
     subtitle = spec.subtitle
-    if model.period_s != spec.period_s or model.alpha_deg != spec.alpha_deg or model.glitch_amp != spec.glitch_amp:
+    if model.period_s != spec.period_s or model.alpha_deg != spec.alpha_deg or model.glitch_amp != spec.glitch_amp or model.zeta_deg != spec.zeta_deg:
         subtitle = f"Spin {model.frequency_hz:.4g} Hz  |  observer {model.zeta_deg:g}°"
     bw = d.textlength(badge, font=badge_font)
     avail = width - int(width * 0.018) - bw - 16 - sub_x - int(width * 0.015)
@@ -728,24 +729,40 @@ def render_demo_gif(
     seconds: float = 6.0,
 ) -> Path:
     """Animated showcase: rotating magnetospheres sweeping lighthouse beams."""
-    n_frames = round(seconds * fps)
-    per = n_frames / len(DEMO_ORDER)
-    frames: list[Image.Image] = []
-    for i in range(n_frames):
-        k = min(len(DEMO_ORDER) - 1, int(i / per))
-        pid = DEMO_ORDER[k]
-        local = (i - k * per) / per
-        frame = render_panel(pid, phase=float(local), width=width * 2, height=height * 2)
-        frame = frame.resize((width, height), Image.LANCZOS)
-        frames.append(frame.convert("P", palette=Image.ADAPTIVE, colors=128))
+    if not 1 <= fps <= 100 or not np.isfinite(seconds) or seconds <= 0:
+        raise ValueError("GIF duration must be positive and finite, fps must be in 1..100")
+    if min(width, height) <= 0 or max(width, height) > 65535:
+        raise ValueError("GIF dimensions must be in 1..65535")
+    if not np.isfinite(seconds * 100):
+        raise ValueError("GIF duration is too large")
+    count = round(seconds * fps)
+    if count < 1:
+        raise ValueError("duration is too short for a single frame at this rate")
+    ticks = round(seconds * 100)
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    frames[0].save(
-        out,
-        save_all=True,
-        append_images=frames[1:],
-        duration=round(1000 / fps),
-        loop=0,
-        optimize=True,
-    )
+
+    # Quantize cumulative boundaries, so the entire loop has one rounding
+    # error and each preset starts precisely at phase zero.
+    with TemporaryDirectory(dir=out.parent) as stage:
+        target = Path(stage) / out.name
+        with target.open("wb") as stream:
+            cuts = min(count, len(DEMO_ORDER))
+            for k, pid in enumerate(DEMO_ORDER[:cuts]):
+                first = k * count // cuts
+                end = (k + 1) * count // cuts
+                for i in range(first, end):
+                    phase = (i - first) / (end - first)
+                    frame = render_frame(pid, phase, width, height)
+                    indexed = frame.convert("P", palette=Image.Palette.ADAPTIVE, colors=128)
+                    if i == 0:
+                        header, _ = GifImagePlugin.getheader(indexed, info={"loop": 0})
+                        stream.writelines(header)
+                    start = (i * ticks + count // 2) // count
+                    stop = ((i + 1) * ticks + count // 2) // count
+                    stream.writelines(GifImagePlugin.getdata(
+                        indexed, duration=(stop - start) * 10, include_color_table=i > 0,
+                    ))
+            stream.write(b";")  # GIF trailer
+        target.replace(out)
     return out
