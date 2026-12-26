@@ -7,7 +7,7 @@ Pure Python + NumPy, CPU-only, MIT licensed.
 
 ## What it simulates
 
-- **Relativistic dipole magnetosphere**: closed corotating dipole loops `r = r_max sin^2(theta)` drawn in several meridional planes around the inclined magnetic axis, plus open polar-cap field lines that cross the **light cylinder** `R_LC = c P / (2 pi)` and are swept back into the wind zone. Magnetar presets add an azimuthal magnetospheric twist and a giant-flare glow.
+- **Schematic dipole magnetosphere**: closed corotating dipole loops `r = r_max sin^2(theta)` drawn in several meridional planes around the inclined magnetic axis, plus open polar-cap field lines that bend at the **light-cylinder radius** `R_LC = c P / (2 pi)` and are swept back into the wind zone. Magnetar presets add an azimuthal magnetospheric twist and a giant-flare glow.
 - **Derived observables**: surface dipole field `B_s = 3.2e19 sqrt(P Pdot)` G, spin-down luminosity `E_dot = 4 pi^2 I Pdot / P^3`, characteristic age `tau_c = P / (2 Pdot)`, and the polar-cap half-angle.
 - **Lighthouse pulse profiles** from the rotating-vector geometry (inclination `alpha`, viewing angle `zeta`): twin main pulse + interpulse, razor-sharp millisecond pulses and symmetric orthogonal double pulses.
 - **Spin evolution**: secular spin-down, starquake / vortex-unpinning **glitches** (`delta nu / nu`) with exponential recovery, and for the double pulsar the orbital Shapiro-delay residual and eclipse flux.
@@ -30,7 +30,7 @@ Pure Python + NumPy, CPU-only, MIT licensed.
 ## Install
 
 ```bash
-pip install git+https://github.com/proofgauge/magnetar
+python -m pip install .  # from this checkout, Python 3.11+
 ```
 
 ## CLI
@@ -46,6 +46,35 @@ magnetar studio --port 8765                             # local dark-mode web UI
 ```
 
 Overrides for `render` / `analyze`: `--period` (ms), `--alpha` (deg), `--zeta` (deg), `--glitch` (delta nu / nu), `--phase`.
+
+## Reproduce a timing experiment
+
+Try a synthetic 1 ms initial period with the magnetic field of the SGR preset.
+
+```bash
+magnetar analyze --preset sgr-magnetar-flare --period 1 --phase 1
+magnetar render --preset sgr-magnetar-flare --period 1 --phase 1 --out build/fast.png --json build/fast.json
+```
+
+The two JSON outputs agree. The top-level `frequency_hz` is the initial 1,000 Hz. The nested `history.frequency_hz` at day 120 is about 3.61118 Hz. This deliberately extreme example tests the limits of a linear approximation. The illustration uses a fixed dipole, with constant `K = P₀ Ṗ₀` even when overriding the initial period. Check the result independently by integrating `d(P²)/dt = 2K`.
+
+```python
+import json
+import math
+from pathlib import Path
+
+record = json.loads(Path("build/fast.json").read_text())
+expected = 1 / math.sqrt(0.001**2 + 2 * (7.547 * 4.9e-10) * 120 * 86400)
+assert math.isclose(record["history"]["frequency_hz"], expected, rel_tol=1e-12)
+```
+
+The normalized `--phase` runs from 0 through 1. The animation compares independent clocks side by side. Two spin turns, one binary orbit and a 120-day history each span the display. They do not represent a shared elapsed time. The top-level HUD shows initial conditions. The timing cursor and JSON show the current sample.
+
+- At `--preset vela-glitch --phase 0.4`, the day 48 jump is measured relative to the local secular frequency. A permanent 65% step remains as the other 35% recovers exponentially over an 18-day time constant. The history uses the exact event epoch when it has at least three points. Read its returned day coordinates.
+- At `--preset binary-double-pulsar --phase 0.25`, eclipse flux reaches 0.08 and the delay reaches `38 ln(1.93 / 0.07)` microseconds above the phase 0.75 reference. These are illustrative coefficients.
+- The dipole projection, wind bend at spherical radius R_LC, flare and binary separation are schematic. This model excludes plasma dynamics and relativistic ray tracing. The checked-in images show the initial version.
+
+The supported inputs are finite, with period at least 0.5 ms, inclination 0–90°, viewing angle 0–180° and fractional glitch 0–1. The CLI takes a fraction, such as `--glitch 3e-6`. The Studio slider and its HTTP query use millionths, such as `glitch=3`.
 
 ## Studio
 

@@ -14,6 +14,7 @@ from magnetar.studio import serve_studio
 
 def _add_override_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--preset", default="crab-pulsar", choices=PRESET_ORDER, help="Preset ID")
+    p.add_argument("--phase", type=float, default=0.0, help="Animation phase in [0, 1]")
     p.add_argument("--period", type=float, default=None, help="Spin period override in ms")
     p.add_argument("--alpha", type=float, default=None, help="Magnetic inclination alpha (deg)")
     p.add_argument("--zeta", type=float, default=None, help="Viewing angle zeta (deg)")
@@ -48,7 +49,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_ren.add_argument("--out", default="magnetar.png", help="Output PNG path")
     p_ren.add_argument("--width", type=int, default=960, help="Image width in pixels")
     p_ren.add_argument("--height", type=int, default=540, help="Image height in pixels")
-    p_ren.add_argument("--phase", type=float, default=0.0, help="Animation phase in [0, 1]")
     p_ren.add_argument("--json", default=None, help="Optional path to write telemetry JSON")
 
     p_sh = sub.add_parser("sheet", help="Render the 3x2 6-preset proof sheet")
@@ -79,23 +79,35 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{spec.preset_id:22s}  {spec.title:28s}  {spec.subtitle}")
         return 0
 
-    if args.command == "analyze":
-        print(json.dumps(telemetry(args.preset, _overrides_from_args(args)), indent=2))
-        return 0
-
-    if args.command == "render":
-        ov = _overrides_from_args(args)
+    if args.command in ("analyze", "render"):
+        try:
+            ov = _overrides_from_args(args)
+            data = telemetry(args.preset, ov, phase=args.phase)
+            payload = json.dumps(data, indent=2, allow_nan=False)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.command == "analyze":
+            print(payload)
+            return 0
+        if args.width <= 0 or args.height <= 0:
+            parser.error("frame dimensions must be positive")
+        if args.json:
+            png, sidecar = Path(args.out), Path(args.json)
+            if png.resolve() == sidecar.resolve() or (
+                png.exists() and sidecar.exists() and png.samefile(sidecar)
+            ):
+                parser.error("--out and --json need distinct paths")
         img = render_frame(
             args.preset, phase=args.phase, width=args.width, height=args.height, overrides=ov
         )
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
-        img.save(out)
+        img.save(out, format="PNG")
         print(f"wrote {out}")
         if args.json:
             jp = Path(args.json)
             jp.parent.mkdir(parents=True, exist_ok=True)
-            jp.write_text(json.dumps(telemetry(args.preset, ov), indent=2))
+            jp.write_text(payload + "\n", encoding="utf-8")
             print(f"wrote {jp}")
         return 0
 

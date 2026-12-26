@@ -12,6 +12,8 @@ C_KM_S = 299792.458
 I_NS_CGS = 1.0e45  # neutron-star moment of inertia, g cm^2
 B_COEFF = 3.2e19  # G, surface dipole field B_s = 3.2e19 sqrt(P Pdot)
 SECONDS_PER_YEAR = 365.25 * 86400.0
+HISTORY_DAYS = 120.0
+GLITCH_FRACTION = 0.4
 
 
 @dataclass(frozen=True)
@@ -22,6 +24,26 @@ class Overrides:
     alpha_deg: float | None = None
     zeta_deg: float | None = None
     glitch_amp: float | None = None
+
+
+    def __post_init__(self) -> None:
+        for name, value in vars(self).items():
+            if value is not None and not np.isfinite(value):
+                raise ValueError(f"{name} must be finite")
+        if self.period_ms is not None and self.period_ms < 0.5:
+            raise ValueError("period_ms must be at least 0.5 ms")
+        if self.alpha_deg is not None and not 0 <= self.alpha_deg <= 90:
+            raise ValueError("alpha_deg must be between 0 and 90")
+        if self.zeta_deg is not None and not 0 <= self.zeta_deg <= 180:
+            raise ValueError("zeta_deg must be between 0 and 180")
+        if self.glitch_amp is not None and not 0 <= self.glitch_amp <= 1:
+            raise ValueError("glitch_amp must be a fraction between 0 and 1")
+
+
+def validate_phase(phase: float) -> float:
+    if not 0 <= phase <= 1:
+        raise ValueError("phase must be between 0 and 1")
+    return float(phase)
 
 
 def light_cylinder_km(period_s: float) -> float:
@@ -36,7 +58,7 @@ def surface_field_gauss(period_s: float, pdot: float) -> float:
 
 def spin_down_luminosity(period_s: float, pdot: float, inertia: float = I_NS_CGS) -> float:
     """Rotational energy loss rate E_dot = 4 pi^2 I Pdot / P^3 in erg/s."""
-    return 4.0 * np.pi**2 * inertia * pdot / period_s**3
+    return 4.0 * np.pi**2 * inertia * pdot / period_s / period_s / period_s
 
 
 def characteristic_age_yr(period_s: float, pdot: float) -> float:
@@ -65,23 +87,19 @@ def open_field_line(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Open polar-cap line in the magnetic meridional plane.
 
-    Follows the dipole from the polar cap to the light cylinder, then bends
-    backward (swept by rotation) in the wind zone beyond R_LC.
+    Follow the dipole to spherical radius R_LC. The subsequent bend to
+    r_end is a schematic wind zone, parameterized by increasing radius.
     """
-    r_max = r_star / max(np.sin(theta_foot) ** 2, 1e-12)
-    r_in = np.geomspace(r_star, r_lc, n // 2)
-    s = np.sqrt(np.clip(r_in / r_max, 0.0, 1.0))
-    theta = np.arcsin(s)
-    xs = list(r_in * np.sin(theta))
-    zs = list(r_in * np.cos(theta))
-    x0, z0 = xs[-1], zs[-1]
-    slope = np.arctan2(x0, z0)
-    t = np.linspace(0.0, 1.0, n // 2)[1:]
-    ext = (r_end - r_lc) * t
-    ang = slope + 1.2 * t**0.8
-    xs += list(x0 + ext * np.sin(ang))
-    zs += list(z0 + ext * np.cos(ang))
-    return np.array(xs), np.array(zs)
+    if n < 3 or not 0 < r_star < r_lc < r_end:
+        raise ValueError("need n >= 3 and 0 < r_star < r_lc < r_end")
+    if not 0.0 <= theta_foot <= np.arcsin(np.sqrt(r_star / r_lc)):
+        raise ValueError("footpoint must lie inside the polar cap")
+    r_in = np.geomspace(r_star, r_lc, (n + 1) // 2)
+    theta = np.arcsin(np.clip(np.sqrt(r_in / r_star) * np.sin(theta_foot), 0, 1))
+    t = np.linspace(0.0, 1.0, n - len(r_in) + 1)[1:]
+    r = np.concatenate((r_in, r_lc + (r_end - r_lc) * t))
+    angle = np.concatenate((theta, theta[-1] + 0.4 * t**1.5))
+    return r * np.sin(angle), r * np.cos(angle)
 
 
 def pulse_profile(
@@ -104,11 +122,32 @@ def pulse_profile(
     z = np.radians(zeta_deg)
     w = np.radians(max(beam_width_deg, 0.5))
     base = np.cos(a) * np.cos(z)
-    amp = np.sin(a) * np.sin(z) * np.cos(phi)
+    # sin(pi) in floating point creates spurious pulses for a polar observer.
+    sin_z = 0.0 if zeta_deg in (0.0, 180.0) else np.sin(z)
+    amp = np.sin(a) * sin_z * np.cos(phi)
     psi_n = np.arccos(np.clip(base + amp, -1.0, 1.0))
     psi_s = np.arccos(np.clip(-(base + amp), -1.0, 1.0))
     inten = np.exp(-0.5 * (psi_n / w) ** 2) + 0.85 * np.exp(-0.5 * (psi_s / w) ** 2)
     return phases, inten
+
+
+def _spin_terms(
+    period_s: float, pdot: float, glitch_amp: float, recovery_days: float,
+    days: np.ndarray, glitch_day: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Secular fractional shift and glitch fraction of the local frequency."""
+    if not np.isfinite([period_s, pdot, glitch_amp, recovery_days]).all():
+        raise ValueError("spin parameters must be finite")
+    if period_s <= 0 or pdot < 0 or glitch_amp < 0 or recovery_days <= 0:
+        raise ValueError("need positive period and recovery, nonnegative pdot and glitch")
+    # Fixed dipole strength gives P(t)^2 = P0^2 + 2 P0 Pdot0 t.
+    # Retain tiny fractional shifts of recycled pulsars.
+    x = 2 * pdot * days * 86400.0 / period_s
+    secular = np.expm1(-0.5 * np.log1p(x))
+    dt = np.maximum(0.0, days - glitch_day)
+    jump = np.where(days >= glitch_day,
+                    glitch_amp * (0.65 + 0.35 * np.exp(-dt / recovery_days)), 0.0)
+    return secular, jump
 
 
 def spin_history(
@@ -117,39 +156,42 @@ def spin_history(
     glitch_amp: float,
     recovery_days: float,
     n: int = 400,
-    span_days: float = 120.0,
+    span_days: float = HISTORY_DAYS,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Fractional spin-frequency history with an optional starquake glitch.
 
     Returns (days, secular residual, residual including glitch), both as
     (nu - nu_0) / nu_0. A glitch is a sudden spin-up: 65% permanent step plus
-    35% exponential recovery.
+    35% exponential recovery, expressed relative to the local secular
+    frequency. With n >= 3 the glitch time is sampled exactly.
     """
+    if n < 2 or not np.isfinite(span_days) or span_days <= 0:
+        raise ValueError("need n >= 2 and a positive finite duration")
     days = np.linspace(0.0, span_days, n)
-    nu0 = 1.0 / period_s
-    nudot = -pdot / period_s**2
-    secular = nudot * days * 86400.0 / nu0
-    glitch_day = span_days * 0.4
-    jump = np.zeros_like(days)
-    if glitch_amp > 0.0:
-        after = days >= glitch_day
-        dt = days - glitch_day
-        jump[after] = glitch_amp * (0.65 + 0.35 * np.exp(-dt[after] / recovery_days))
-    return days, secular, secular + jump
+    glitch_day = span_days * GLITCH_FRACTION
+    if n >= 3:
+        days[round((n - 1) * GLITCH_FRACTION)] = glitch_day
+    secular, jump = _spin_terms(period_s, pdot, glitch_amp, recovery_days, days, glitch_day)
+    return days, secular, secular + (1 + secular) * jump
+
+
+def _binary_at(orb: np.ndarray, eclipse_half_width: float = 0.035) -> tuple[np.ndarray, np.ndarray]:
+    # Fix the zero at inferior conjunction even on grids that miss phase 0.75.
+    conj = np.sin(2.0 * np.pi * (orb % 1.0))
+    shapiro = -38.0 * np.log((1.0 - 0.93 * conj) / (1.0 + 0.93))
+    d = ((orb - 0.25 + 0.5) % 1.0) - 0.5
+    flux = 1.0 - 0.92 * np.exp(-0.5 * (d / eclipse_half_width) ** 2)
+    return shapiro, flux
 
 
 def binary_timing(
     n: int = 361, eclipse_half_width: float = 0.035
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Double-pulsar orbital phase, Shapiro-delay residual (us) and eclipse flux."""
+    if n < 2 or not np.isfinite(eclipse_half_width) or eclipse_half_width <= 0:
+        raise ValueError("need n >= 2 and a positive finite eclipse width")
     orb = np.linspace(0.0, 1.0, n)
-    psi = 2.0 * np.pi * orb
-    # superior conjunction of A (behind companion) at orbital phase 0.25
-    conj = np.cos(psi - np.pi / 2.0)
-    shapiro = -38.0 * np.log(np.clip(1.0 - 0.93 * conj, 1e-3, None))
-    shapiro -= shapiro.min()
-    d = np.abs(((orb - 0.25 + 0.5) % 1.0) - 0.5)
-    flux = 1.0 - 0.92 * np.exp(-0.5 * (d / eclipse_half_width) ** 2)
+    shapiro, flux = _binary_at(orb, eclipse_half_width)
     return orb, shapiro, flux
 
 
@@ -197,15 +239,14 @@ def build_model(preset_id: str, overrides: Overrides | None = None) -> PulsarMod
     """Build the derived physical model for a preset with optional overrides."""
     spec = get_preset(preset_id)
     ov = overrides or Overrides()
-    period_s = spec.period_s if ov.period_ms is None else max(ov.period_ms, 0.5) / 1000.0
-    pdot = spec.pdot
-    if ov.period_ms is not None:
-        # keep B_s fixed when the period slider moves: Pdot scales as 1 / P
-        b = surface_field_gauss(spec.period_s, spec.pdot)
-        pdot = (b / B_COEFF) ** 2 / period_s
-    alpha = spec.alpha_deg if ov.alpha_deg is None else float(np.clip(ov.alpha_deg, 0.0, 90.0))
-    zeta = spec.zeta_deg if ov.zeta_deg is None else float(np.clip(ov.zeta_deg, 0.0, 180.0))
-    glitch = spec.glitch_amp if ov.glitch_amp is None else max(0.0, ov.glitch_amp)
+    period_s = spec.period_s if ov.period_ms is None else ov.period_ms / 1000.0
+    # Preserve P Pdot when adjusting period at fixed dipole strength.
+    pdot = spec.pdot * (spec.period_s / period_s)
+    if pdot == 0 or not np.isfinite(period_s / pdot):
+        raise ValueError("period is too large to represent the spin history")
+    alpha = spec.alpha_deg if ov.alpha_deg is None else ov.alpha_deg
+    zeta = spec.zeta_deg if ov.zeta_deg is None else ov.zeta_deg
+    glitch = spec.glitch_amp if ov.glitch_amp is None else ov.glitch_amp
     r_lc = light_cylinder_km(period_s)
     return PulsarModel(
         spec=spec,
@@ -222,11 +263,30 @@ def build_model(preset_id: str, overrides: Overrides | None = None) -> PulsarMod
     )
 
 
-def telemetry(preset_id: str, overrides: Overrides | None = None) -> dict[str, object]:
-    """Return JSON-serialisable telemetry for a preset."""
+def telemetry(
+    preset_id: str, overrides: Overrides | None = None, *, phase: float = 0.0,
+) -> dict[str, object]:
+    """Sample the independent display clocks at one normalized animation phase."""
+    phase = validate_phase(phase)
     m = build_model(preset_id, overrides)
     _, prof = m.profile()
-    return {
+    spin = (2 * phase) % 1.0
+    _, intensity = pulse_profile(m.alpha_deg, m.zeta_deg, m.spec.beam_width_deg, np.array([spin]))
+    day = HISTORY_DAYS * phase
+    secular, jump = _spin_terms(
+        m.period_s, m.pdot, m.glitch_amp, m.spec.glitch_recovery_days,
+        np.asarray(day), GLITCH_FRACTION * HISTORY_DAYS,
+    )
+    info: dict[str, object] = {
+        "phase": phase,
+        "spin_phase_turns": spin,
+        "pulse_intensity": float(intensity[0]),
+        "history": {
+            "day": day,
+            "secular_delta_nu_over_nu0": float(secular),
+            "glitch_fraction": float(jump),
+            "frequency_hz": float(m.frequency_hz * (1 + secular) * (1 + jump)),
+        },
         "preset": preset_id,
         "title": m.spec.title,
         "period_ms": round(m.period_s * 1000.0, 6),
@@ -244,3 +304,12 @@ def telemetry(preset_id: str, overrides: Overrides | None = None) -> dict[str, o
         "glitch_delta_nu_over_nu": m.glitch_amp,
         "binary": m.spec.binary,
     }
+    if m.spec.binary:
+        delay, flux = _binary_at(np.asarray(phase))
+        info["orbit"] = {
+            "phase": phase,
+            "elapsed_hours": phase * m.spec.orbital_hours,
+            "shapiro_delay_us": float(delay),
+            "relative_flux": float(flux),
+        }
+    return info

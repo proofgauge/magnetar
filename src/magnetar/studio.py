@@ -8,14 +8,14 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from magnetar.physics import Overrides, telemetry
+from magnetar.physics import Overrides, telemetry, validate_phase
 from magnetar.presets import PRESET_ORDER, get_preset, list_presets
 from magnetar.renderer import render_frame
 
 SLIDERS = (
-    ("period", "Spin Period P (ms)", 1.0, 12000.0, 0.1),
+    ("period", "Spin Period P (ms)", 0.5, 12000.0, 0.0001),
     ("alpha", "Inclination \u03b1 (deg)", 0.0, 90.0, 1.0),
-    ("zeta", "Viewing Angle \u03b6 (deg)", 0.0, 180.0, 1.0),
+    ("zeta", "Viewing Angle \u03b6 (deg)", 0.0, 180.0, 0.1),
     ("glitch", "Glitch Amplitude \u0394\u03bd/\u03bd (\u00d710\u207b\u2076)", 0.0, 20.0, 0.1),
 )
 
@@ -89,7 +89,7 @@ def build_studio_html() -> str:
         + sliders_html
         + """
     <label>Phase <strong id="v_phase"></strong></label>
-    <input id="phase" type="range" min="0" max="1" step="0.01" value="0" />
+    <input id="phase" type="range" min="0" max="1" step="0.001" value="0" />
     <div class="row">
       <button id="playBtn">Play</button>
       <button id="resetBtn">Reset</button>
@@ -121,26 +121,31 @@ function query() {
 function labels() {
   for (const id of ids) {
     const v = Number(document.getElementById(id).value);
-    document.getElementById("v_" + id).textContent = id === "period" ? v.toFixed(2) : (id === "glitch" ? v.toFixed(1) : v.toFixed(0));
+    document.getElementById("v_" + id).textContent = id === "period" ? v.toFixed(4) : v.toFixed(1);
   }
-  document.getElementById("v_phase").textContent = Number(document.getElementById("phase").value).toFixed(2);
+  document.getElementById("v_phase").textContent = Number(document.getElementById("phase").value).toFixed(3);
 }
 function sci(x) { return Number(x).toExponential(2).replace("e+", "e"); }
 function refresh() {
   labels();
   const my = ++seq;
+  clearTimeout(timer);
   document.getElementById("status").textContent = "computing...";
   const qs = query();
   const img = document.getElementById("view");
   const next = new Image();
-  next.onload = function() { if (my === seq) { img.src = next.src; } };
+  function done() {
+    if (my === seq && playing) timer = setTimeout(advance, 100);
+  }
+  next.onload = function() { if (my === seq) img.src = next.src; done(); };
+  next.onerror = done;
   next.src = "/api/render?" + qs;
   document.getElementById("pngBtn").href = "/api/render?" + qs + "&download=1";
   document.getElementById("jsonBtn").href = "/api/telemetry?" + qs;
   fetch("/api/analyze?" + qs).then(r => r.json()).then(m => {
     if (my !== seq) return;
     const cards = [
-      ["PERIOD", m.period_ms.toFixed(m.period_ms < 10 ? 3 : 2) + " ms"],
+      ["PERIOD", String(m.period_ms) + " ms"],
       ["B SURFACE", sci(m.b_surface_gauss) + " G"],
       ["E DOT", sci(m.spin_down_luminosity_erg_s) + " erg/s"],
       ["R LC", m.light_cylinder_km.toFixed(1) + " km"],
@@ -151,28 +156,39 @@ function refresh() {
     document.getElementById("status").textContent = m.title + " | spin " + m.frequency_hz.toFixed(3) + " Hz | R_LC = " + m.light_cylinder_star_radii + " R*";
   });
 }
+function pause() {
+  playing = false;
+  clearTimeout(timer);
+  document.getElementById("playBtn").textContent = "Play";
+}
 function applyPresetDefaults() {
+  pause();
+  document.getElementById("phase").value = 0;
   const d = DEFAULTS[document.getElementById("preset").value];
   for (const id of ids) document.getElementById(id).value = d[id];
   refresh();
 }
+function advance() {
+  const p = document.getElementById("phase");
+  p.value = ((Number(p.value) + 0.025) % 1.0).toFixed(3);
+  refresh();
+}
 document.getElementById("preset").addEventListener("change", applyPresetDefaults);
 document.getElementById("resetBtn").addEventListener("click", applyPresetDefaults);
-for (const id of ids) document.getElementById(id).addEventListener("input", function() { labels(); clearTimeout(timer); timer = setTimeout(refresh, 250); });
-document.getElementById("phase").addEventListener("input", function() {
+for (const id of [...ids, "phase"]) document.getElementById(id).addEventListener("input", () => {
+  pause();
+  ++seq;
   labels();
   const qs = query();
-  document.getElementById("view").src = "/api/render?" + qs;
   document.getElementById("pngBtn").href = "/api/render?" + qs + "&download=1";
+  document.getElementById("jsonBtn").href = "/api/telemetry?" + qs;
+  timer = setTimeout(refresh, 150);
 });
 document.getElementById("playBtn").addEventListener("click", function() {
-  if (playing) { clearInterval(playing); playing = null; this.textContent = "Play"; return; }
+  if (playing) { pause(); return; }
   this.textContent = "Pause";
-  playing = setInterval(function() {
-    const p = document.getElementById("phase");
-    p.value = ((Number(p.value) + 0.025) % 1.0).toFixed(3);
-    p.dispatchEvent(new Event("input"));
-  }, 150);
+  playing = true;
+  advance();
 });
 applyPresetDefaults();
 </script>
@@ -184,10 +200,7 @@ applyPresetDefaults();
 
 def _num(qs: dict[str, list[str]], key: str) -> float | None:
     if qs.get(key):
-        try:
-            return float(qs[key][0])
-        except ValueError:
-            return None
+        return float(qs[key][0])
     return None
 
 
@@ -205,7 +218,7 @@ def parse_params(qs: dict[str, list[str]]) -> tuple[str, float, Overrides]:
         zeta_deg=_num(qs, "zeta"),
         glitch_amp=None if glitch is None else glitch * 1e-6,
     )
-    return preset, phase, ov
+    return preset, validate_phase(phase), ov
 
 
 def make_handler() -> type[BaseHTTPRequestHandler]:
@@ -232,24 +245,23 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                 self._send(html_bytes, "text/html; charset=utf-8")
                 return
 
-            if parsed.path == "/api/analyze":
-                preset, _, ov = parse_params(qs)
-                self._send(json.dumps(telemetry(preset, ov)).encode("utf-8"), "application/json")
-                return
-
-            if parsed.path == "/api/render":
-                preset, phase, ov = parse_params(qs)
-                img = render_frame(preset, phase=phase, width=960, height=540, overrides=ov)
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                name = f"magnetar-{preset}.png" if "download" in qs else None
-                self._send(buf.getvalue(), "image/png", name)
-                return
-
-            if parsed.path == "/api/telemetry":
-                preset, _, ov = parse_params(qs)
-                body = json.dumps(telemetry(preset, ov), indent=2).encode("utf-8")
-                self._send(body, "application/json", f"magnetar-{preset}.json")
+            if parsed.path in ("/api/analyze", "/api/telemetry", "/api/render"):
+                try:
+                    preset, phase, ov = parse_params(qs)
+                    data = telemetry(preset, ov, phase=phase)
+                except ValueError as exc:
+                    self.send_error(HTTPStatus.BAD_REQUEST, str(exc))
+                    return
+                if parsed.path == "/api/render":
+                    img = render_frame(preset, phase=phase, width=960, height=540, overrides=ov)
+                    buf = io.BytesIO()
+                    img.save(buf, format="PNG")
+                    name = f"magnetar-{preset}.png" if "download" in qs else None
+                    self._send(buf.getvalue(), "image/png", name)
+                else:
+                    body = (json.dumps(data, indent=2, allow_nan=False) + "\n").encode("utf-8")
+                    name = f"magnetar-{preset}.json" if parsed.path == "/api/telemetry" else None
+                    self._send(body, "application/json", name)
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND)
