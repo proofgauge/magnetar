@@ -50,6 +50,7 @@ def build_studio_html() -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>magnetar studio</title>
 <style>
+:root { color-scheme: dark; }
   :root { --bg:#03050c; --panel:#080b16; --border:#223050; --text:#e8f0ff; --muted:#8094b8; --accent:#50e1ff; --vio:#b482ff; }
   * { box-sizing: border-box; }
   body { margin:0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--bg); color: var(--text); }
