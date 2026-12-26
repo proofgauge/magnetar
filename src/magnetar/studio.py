@@ -38,7 +38,7 @@ def build_studio_html() -> str:
     )
     defaults = {pid: _defaults(pid) for pid in PRESET_ORDER}
     sliders_html = "\n".join(
-        f'<label>{label} <strong id="v_{sid}"></strong></label>\n'
+        f'<label for="{sid}">{label} <strong id="v_{sid}"></strong></label>\n'
         f'<input id="{sid}" type="range" min="{lo}" max="{hi}" step="{st}" />'
         for sid, label, lo, hi, st in SLIDERS
     )
@@ -72,6 +72,15 @@ def build_studio_html() -> str:
   .card .k { font-size:10px; color: var(--muted); }
   .card .v { font-size:15px; font-weight:bold; margin-top:4px; }
   #status { font-size:11px; color: var(--muted); margin-top:10px; }
+
+@media (max-width: 1100px) {
+  header { flex-wrap: wrap; gap: 8px; padding: 14px; }
+  main { grid-template-columns: minmax(0, 1fr); padding: 12px; gap: 12px; }
+  main > *, label, input, select { min-width: 0; }
+  .metrics { grid-template-columns: repeat(auto-fit, minmax(min(138px, 100%), 1fr)); }
+  .card { overflow-wrap: anywhere; }
+  .row { flex-wrap: wrap; }
+}
 </style>
 </head>
 <body>
@@ -88,7 +97,7 @@ def build_studio_html() -> str:
     """
         + sliders_html
         + """
-    <label>Phase <strong id="v_phase"></strong></label>
+    <label for="phase">Phase <strong id="v_phase"></strong></label>
     <input id="phase" type="range" min="0" max="1" step="0.001" value="0" />
     <div class="row">
       <button id="playBtn">Play</button>
