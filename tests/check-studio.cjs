@@ -1,12 +1,15 @@
 // Run against an already started local Studio. Playwright is a test-only dependency.
 const assert = require("node:assert/strict");
-const { chromium } = require("playwright");
+const { chromium, firefox, webkit } = require("playwright");
 
 async function main() {
   const root = new URL(process.argv[2]);
   assert.equal(root.protocol, "http:");
   assert.equal(root.hostname, "127.0.0.1");
-  const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH});
+  const engine = process.env.STUDIO_BROWSER || "chromium";
+  const type = { chromium, firefox, webkit }[engine];
+  assert.ok([chromium, firefox, webkit].includes(type), "Unsupported STUDIO_BROWSER");
+  const browser = await type.launch(type === chromium ? { executablePath: process.env.CHROMIUM_PATH } : {});
   try {
     const page = await browser.newPage();
     const errors = [];
@@ -40,6 +43,57 @@ async function main() {
         !field.getAttribute("aria-label") && !field.getAttribute("aria-labelledby"))
         .map(field => field.id || field.tagName));
     assert.deepEqual(unlabelled, [], "Missing label");
+    const ready = phase => page.waitForFunction(value => {
+      const image = document.querySelector("#view");
+      return image.complete && image.naturalWidth === 960 && image.naturalHeight === 540 &&
+        Number(new URL(image.src).searchParams.get("phase")) === value &&
+        document.querySelectorAll('a[aria-disabled="false"][href]').length === 2;
+    }, phase);
+    const change = value => page.locator("#phase").evaluate((slider, value) => {
+      slider.value = value;
+      slider.dispatchEvent(new Event("input", { bubbles: true }));
+      return ["#pngBtn", "#jsonBtn"].every(name => {
+        const a = document.querySelector(name);
+        return !a.hasAttribute("href") && a.getAttribute("aria-disabled") === "true";
+      });
+    }, value);
+    await ready(0);
+    // Force an old response to arrive after the current preview.
+    let held;
+    await page.route(root.origin + "/api/analyze?*", async route => {
+      const phase = Number(new URL(route.request().url()).searchParams.get("phase"));
+      if (phase === 0.25) held = route;
+      else if (phase === 0.75) await route.fulfill({ status: 503, body: "unavailable" });
+      else await route.continue();
+    });
+    const older = page.waitForRequest(r => r.url().includes("/api/analyze?"));
+    assert.ok(await change("0.25"));
+    await older;
+    assert.ok(await change("0.5"));
+    await ready(0.5);
+    const oldResponse = page.waitForResponse(r => r.url() === held.request().url());
+    await held.fulfill({ status: 503, body: "late failure" });
+    await (await oldResponse).finished();
+    const [png, json, preview] = await page.evaluate(() => [
+      document.querySelector("#pngBtn").href, document.querySelector("#jsonBtn").href,
+      document.querySelector("#view").src
+    ]);
+    for (const url of [png, json, preview]) {
+      assert.equal(new URL(url).origin, root.origin);
+      const params = new URL(url).searchParams;
+      params.delete("download");
+      assert.equal(params.toString(), new URL(preview).searchParams.toString());
+      assert.equal(Number(params.get("phase")), 0.5);
+    }
+    const result = await page.request.get(json);
+    assert.equal((await result.json()).phase, 0.5);
+    const image = await page.request.get(png);
+    assert.deepEqual(await image.body(), await (await page.request.get(preview)).body());
+    assert.ok(await change("0.75"));
+    await page.waitForFunction(() => document.querySelector("#status").textContent.includes("failed"));
+    assert.equal(await page.locator("#pngBtn[href], #jsonBtn[href]").count(), 0);
+    await page.locator("#resetBtn").click();
+    await ready(0);
     assert.deepEqual(errors, []);
     const schemes = await page.locator("select").evaluateAll(fields =>
       fields.map(field => getComputedStyle(field).colorScheme));

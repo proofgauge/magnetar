@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import numpy as np
 from PIL import GifImagePlugin, Image, ImageDraw, ImageFilter, ImageFont
 
+from magnetar._delivery import require_suffix, staged
 from magnetar.physics import (
     Overrides,
     PulsarModel,
@@ -740,12 +740,12 @@ def render_demo_gif(
         raise ValueError("duration is too short for a single frame at this rate")
     ticks = round(seconds * 100)
     out = Path(out)
-    out.parent.mkdir(parents=True, exist_ok=True)
+    require_suffix(out, ".gif")
 
     # Quantize cumulative boundaries, so the entire loop has one rounding
     # error and each preset starts precisely at phase zero.
-    with TemporaryDirectory(dir=out.parent) as stage:
-        target = Path(stage) / out.name
+    with staged(out) as pending:
+        target = pending[out]
         with target.open("wb") as stream:
             cuts = min(count, len(DEMO_ORDER))
             for k, pid in enumerate(DEMO_ORDER[:cuts]):
@@ -764,5 +764,4 @@ def render_demo_gif(
                         indexed, duration=(stop - start) * 10, include_color_table=i > 0,
                     ))
             stream.write(b";")  # GIF trailer
-        target.replace(out)
     return out

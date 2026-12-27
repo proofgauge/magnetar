@@ -10,6 +10,12 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+def require_suffix(path: Path, expected: str) -> None:
+    """Check names for fixed-format writers. Allow existing extensionless workflows."""
+    if path.suffix and path.suffix.lower() != expected:
+        raise ValueError(f"Expected a {expected} output filename: {path}")
+
+
 def _state(path: Path) -> tuple[int, ...] | None:
     try:
         info = path.lstat()

@@ -97,6 +97,27 @@ The supported inputs are finite, with period at least 0.5 ms, inclination 0–90
 
 `magnetar studio` serves a dark deep-space console on `http://127.0.0.1:8765` with a preset selector, sliders for **Spin Period P (ms)**, **Inclination alpha (deg)**, **Viewing Angle zeta (deg)**, **Glitch Amplitude** and **Phase** (with playback), live telemetry cards, and one-click **PNG** and **JSON** export.
 
+### Export a matched image and report
+
+Pause playback and choose **Double Pulsar Binary**. Leave the period at
+22.7000 ms and set Phase to 0.250. Wait for the preview and the telemetry
+cards to update together. Both export links then refer to that selection.
+While a new frame loads, the last completed image and cards stay visible
+and exports are disabled. If either request fails, playback stops. Move
+a control or press **Reset** to retry.
+
+Reproduce the same frame and check the eclipse in the command line.
+
+```sh
+magnetar render --preset binary-double-pulsar --phase 0.25 --period 22.7 \
+  --out build/eclipse.png --json build/eclipse.json
+python -c "import json; print(json.load(open('build/eclipse.json'))['orbit']['relative_flux'])"
+```
+
+The flux is approximately 0.08. Entering the preset period keeps the
+**DOUBLE PULSAR** badge. To repeat a Vela experiment with the Studio
+glitch control at 5.0, use `magnetar analyze --preset vela-glitch --phase 0.4 --glitch 5e-6`.
+
 ## Python API
 
 ```python
@@ -127,6 +148,9 @@ To check the layout locally, start `magnetar studio` on the loopback address.
 With Node.js, Playwright and Chromium installed, run the command below in a
 second terminal. Set `STUDIO_URL` to the local URL printed by Studio.
 The test checks the actual page at eight widths from 320 to 1280 pixels.
+It also delays an older request, compares the selected image and report
+with the export links, and checks failure and recovery. Set `STUDIO_BROWSER`
+to `webkit` or `firefox` to run with another installed Playwright browser.
 Playwright is only needed for this test.
 
 ```sh
@@ -134,6 +158,13 @@ node tests/check-studio.cjs "$STUDIO_URL"
 ```
 
 ## Saving images and reports
+
+For `render`, use `.png` for `--out` and `.json` for `--json`. Use `.gif`
+for `demo`. These commands also accept uppercase extensions and filenames
+without an extension. Swapping a `.png` path and a `.json` path stops
+the command before it draws or replaces either file.
+The GIF writer also rejects links and checks for changes to an existing
+destination before replacing it.
 
 Use separate filenames for the image and its optional JSON report. The CLI checks
 both destinations before drawing. It rejects directories, links and overlapping
@@ -146,4 +177,4 @@ restore leaves the backup at the path shown in the error. Allow space for the
 new files and a copy of the existing image. The two replacements are separate
 filesystem operations. Avoid concurrent writers. A power loss can interrupt the pair.
 
-Run the focused checks with `python -m pytest -q tests/test_render_delivery.py`.
+Run the focused checks with `python -m pytest -q tests/test_render_delivery.py tests/test_editor_exports.py`.

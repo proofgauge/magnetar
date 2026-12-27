@@ -239,7 +239,11 @@ def build_model(preset_id: str, overrides: Overrides | None = None) -> PulsarMod
     """Build the derived physical model for a preset with optional overrides."""
     spec = get_preset(preset_id)
     ov = overrides or Overrides()
-    period_s = spec.period_s if ov.period_ms is None else ov.period_ms / 1000.0
+    # Re-entering the preset in milliseconds must keep the original clock.
+    # For example, 22.7 / 1000 alone gives a different float from 0.0227.
+    period_s = spec.period_s
+    if ov.period_ms is not None and ov.period_ms != spec.period_ms:
+        period_s = ov.period_ms / 1000.0
     # Preserve P Pdot when adjusting period at fixed dipole strength.
     pdot = spec.pdot * (spec.period_s / period_s)
     if pdot == 0 or not np.isfinite(period_s / pdot):

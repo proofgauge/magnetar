@@ -6,7 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
-from magnetar._delivery import staged
+from magnetar._delivery import require_suffix, staged
 from magnetar.physics import Overrides, telemetry
 from magnetar.presets import PRESET_ORDER, list_presets
 from magnetar.renderer import render_demo_gif, render_frame, render_proof_sheet
@@ -99,7 +99,10 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         if args.width <= 0 or args.height <= 0:
             parser.error("frame dimensions must be positive")
         out = Path(args.out)
-        report = Path(args.json) if args.json else None
+        report = Path(args.json) if args.json is not None else None
+        require_suffix(out, ".png")
+        if report is not None:
+            require_suffix(report, ".json")
         with staged(out, report) as files:
             img = render_frame(
                 args.preset, phase=args.phase, width=args.width, height=args.height, overrides=ov

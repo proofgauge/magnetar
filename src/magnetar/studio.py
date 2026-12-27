@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+from decimal import Decimal
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -23,7 +24,7 @@ SLIDERS = (
 def _defaults(preset_id: str) -> dict[str, float]:
     spec = get_preset(preset_id)
     return {
-        "period": round(spec.period_s * 1000.0, 4),
+        "period": spec.period_ms,
         "alpha": spec.alpha_deg,
         "zeta": spec.zeta_deg,
         "glitch": spec.glitch_amp * 1e6,
@@ -67,6 +68,7 @@ def build_studio_html() -> str:
   .row { display:flex; gap:8px; }
   button, a.btn { margin-top:14px; flex:1; text-align:center; padding:9px; background:#0e1830; color: var(--accent); border:1px solid var(--accent); border-radius:6px; cursor:pointer; font-family:inherit; font-weight:bold; text-decoration:none; font-size:12px; }
   button:hover, a.btn:hover { background:#16264a; }
+  a.btn[aria-disabled=true] { opacity:0.55; cursor:default; }
   .preview img { width:100%; border-radius:8px; border:1px solid var(--border); display:block; background:#000; }
   .metrics { display:grid; grid-template-columns: repeat(6, 1fr); gap:10px; margin-top:12px; }
   .card { background:#060914; border:1px solid var(--border); border-radius:6px; padding:10px; }
@@ -105,8 +107,8 @@ def build_studio_html() -> str:
       <button id="resetBtn">Reset</button>
     </div>
     <div class="row">
-      <a class="btn" id="pngBtn" download="magnetar.png">Export PNG</a>
-      <a class="btn" id="jsonBtn" download="magnetar.json">Export JSON</a>
+      <a class="btn" id="pngBtn" aria-disabled="true" download="magnetar.png">Export PNG</a>
+      <a class="btn" id="jsonBtn" aria-disabled="true" download="magnetar.json">Export JSON</a>
     </div>
     <div id="status">ready</div>
   </section>
@@ -136,23 +138,40 @@ function labels() {
   document.getElementById("v_phase").textContent = Number(document.getElementById("phase").value).toFixed(3);
 }
 function sci(x) { return Number(x).toExponential(2).replace("e+", "e"); }
-function refresh() {
+function exportLinks(qs) {
+  for (const [id, url] of [
+    ["pngBtn", "/api/render?" + qs + "&download=1"],
+    ["jsonBtn", "/api/telemetry?" + qs]
+  ]) {
+    const link = document.getElementById(id);
+    if (qs) link.href = url;
+    else link.removeAttribute("href");
+    link.setAttribute("aria-disabled", String(!qs));
+  }
+}
+function refresh(delay = 0) {
   labels();
   const my = ++seq;
   clearTimeout(timer);
-  document.getElementById("status").textContent = "computing...";
+  exportLinks("");
+  document.getElementById("status").textContent = "Updating preview...";
   const qs = query();
-  const img = document.getElementById("view");
-  const next = new Image();
-  function done() {
-    if (my === seq && playing) timer = setTimeout(advance, 100);
-  }
-  next.onload = function() { if (my === seq) img.src = next.src; done(); };
-  next.onerror = done;
-  next.src = "/api/render?" + qs;
-  document.getElementById("pngBtn").href = "/api/render?" + qs + "&download=1";
-  document.getElementById("jsonBtn").href = "/api/telemetry?" + qs;
-  fetch("/api/analyze?" + qs).then(r => r.json()).then(m => {
+  if (delay) timer = setTimeout(() => loadFrame(qs, my), delay);
+  else loadFrame(qs, my);
+}
+async function loadFrame(qs, my) {
+  try {
+    const frame = new Promise((resolve, reject) => {
+      const next = new Image();
+      next.onload = () => resolve(next);
+      next.onerror = reject;
+      next.src = "/api/render?" + qs;
+    });
+    const report = fetch("/api/analyze?" + qs).then(r => {
+      if (!r.ok) throw new Error("Telemetry unavailable");
+      return r.json();
+    });
+    const [image, m] = await Promise.all([frame, report]);
     if (my !== seq) return;
     const cards = [
       ["PERIOD", String(m.period_ms) + " ms"],
@@ -162,9 +181,20 @@ function refresh() {
       ["AGE", sci(m.characteristic_age_yr) + " yr"],
       ["PULSE PEAKS", String(m.pulse_peaks)]
     ];
+    const status = m.title + " | spin " + m.frequency_hz.toFixed(3) + " Hz | R_LC = " + m.light_cylinder_star_radii + " R*";
+    // Swap the already loaded image, cards and export targets together.
+    image.id = "view";
+    image.alt = m.title + " at phase " + m.phase;
+    document.getElementById("view").replaceWith(image);
     document.getElementById("metrics").innerHTML = cards.map(c => '<div class="card"><div class="k">' + c[0] + '</div><div class="v">' + c[1] + '</div></div>').join("");
-    document.getElementById("status").textContent = m.title + " | spin " + m.frequency_hz.toFixed(3) + " Hz | R_LC = " + m.light_cylinder_star_radii + " R*";
-  });
+    document.getElementById("status").textContent = status;
+    exportLinks(qs);
+    if (playing) timer = setTimeout(advance, 100);
+  } catch {
+    if (my !== seq) return;
+    pause();
+    document.getElementById("status").textContent = "Preview update failed. Change a setting or reset to retry.";
+  }
 }
 function pause() {
   playing = false;
@@ -187,12 +217,7 @@ document.getElementById("preset").addEventListener("change", applyPresetDefaults
 document.getElementById("resetBtn").addEventListener("click", applyPresetDefaults);
 for (const id of [...ids, "phase"]) document.getElementById(id).addEventListener("input", () => {
   pause();
-  ++seq;
-  labels();
-  const qs = query();
-  document.getElementById("pngBtn").href = "/api/render?" + qs + "&download=1";
-  document.getElementById("jsonBtn").href = "/api/telemetry?" + qs;
-  timer = setTimeout(refresh, 150);
+  refresh(150);
 });
 document.getElementById("playBtn").addEventListener("click", function() {
   if (playing) { pause(); return; }
@@ -226,7 +251,9 @@ def parse_params(qs: dict[str, list[str]]) -> tuple[str, float, Overrides]:
         period_ms=_num(qs, "period"),
         alpha_deg=_num(qs, "alpha"),
         zeta_deg=_num(qs, "zeta"),
-        glitch_amp=None if glitch is None else glitch * 1e-6,
+        # Translate the decimal slider value to the same float as CLI e-6
+        # notation, avoiding an extra binary rounding for values such as 5.
+        glitch_amp=None if glitch is None else float(Decimal(str(glitch)).scaleb(-6)),
     )
     return preset, validate_phase(phase), ov
 
