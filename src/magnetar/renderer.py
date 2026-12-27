@@ -6,8 +6,9 @@ from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import GifImagePlugin, Image, ImageDraw, ImageFilter, ImageFont
 
+from magnetar._delivery import require_suffix, staged
 from magnetar.physics import (
     Overrides,
     PulsarModel,
@@ -17,6 +18,7 @@ from magnetar.physics import (
     open_field_line,
     pulse_profile,
     spin_history,
+    validate_phase,
 )
 from magnetar.presets import PRESET_ORDER
 
@@ -88,6 +90,10 @@ def fmt_age(yr: float) -> str:
         return f"{yr / 1e6:.1f} Myr"
     if yr >= 1e3:
         return f"{yr / 1e3:.1f} kyr"
+    if yr < 1 / 365.25:
+        return f"{yr * 365.25 * 86400:.1f} s"
+    if yr < 1:
+        return f"{yr * 365.25:.1f} d"
     return f"{yr:.0f} yr"
 
 
@@ -175,7 +181,8 @@ def _embed(
     """Embed a meridional (x, z) curve into 3D around magnetic axis u, with twist."""
     if twist:
         r = np.hypot(x2, z2)
-        ang = twist * np.pi * np.clip(r / r_ref, 0, 1.5) * np.sign(z2 + 1e-12)
+        # Use cos(colatitude) so both hemispheres meet at the equator.
+        ang = twist * np.pi * np.clip(r / r_ref, 0, 1.5) * z2 / np.maximum(r, 1e-12)
         c, s = np.cos(ang), np.sin(ang)
         w = np.cross(m, u)
         horiz = c[:, None] * u[None, :] + s[:, None] * w[None, :]
@@ -266,7 +273,7 @@ def _draw_magnetosphere(
         _glow_line(gd, cd, xy, col, lw, a)
 
     # ---- open polar-cap field lines, swept back beyond the light cylinder
-    theta_pc = np.radians(max(model.polar_cap_deg, 3.0))
+    theta_pc = np.radians(model.polar_cap_deg)
     open_lines = []
     for pole in (1.0, -1.0):
         for k in range(8):
@@ -495,9 +502,9 @@ def _draw_spin_chart(
         d.text((xo + 4, py1 - fs * 1.3), "eclipse", font=fm, fill=(255, 140, 170))
         d.text((px0 + 4, py0 + 2), "Shapiro delay", font=fm, fill=AMBER)
         d.text((px0 + 4, py0 + fs * 1.1 + 3), "pulsed flux", font=fm, fill=CYAN)
-        x = px0 + (phase % 1.0) * (px1 - px0)
+        x = px0 + phase * (px1 - px0)
         d.line([(x, py0), (x, py1)], fill=(255, 255, 255, 170), width=1)
-        xl = "orbital phase"
+        xl = f"orbital phase {phase:.3f}"
     else:
         days, secular, resid = spin_history(
             model.period_s, model.pdot, model.glitch_amp, spec.glitch_recovery_days
@@ -520,7 +527,9 @@ def _draw_spin_chart(
             )
         else:
             _polyline(d, days, secular, plot, (0, days[-1]), yr, CYAN, lw, True)
-        xl = "days"
+        x = px0 + phase * (px1 - px0)
+        d.line([(x, py0), (x, py1)], fill=(255, 255, 255, 170), width=1)
+        xl = f"day {phase * days[-1]:.1f} / {days[-1]:.0f}"
     tw = d.textlength(xl, font=fm)
     d.text((px1 - tw, py1 + 2), xl, font=fm, fill=MUTED)
 
@@ -547,6 +556,7 @@ def render_panel(
     overrides: Overrides | None = None,
 ) -> Image.Image:
     """Render one neutron-star panel (magnetosphere + HUD + bottom strips)."""
+    phase = validate_phase(phase)
     model = build_model(preset_id, overrides)
     spec = model.spec
     img = _backdrop(width, height).copy()
@@ -562,14 +572,18 @@ def render_panel(
     tw = d.textlength(spec.title, font=tf)
     sub_x = int(width * 0.018) + tw + int(width * 0.02)
     badge_font = _font("monobold", int(fs * 0.9))
-    bw = d.textlength(spec.badge, font=badge_font)
+    badge = spec.badge if model.period_s == spec.period_s else "CUSTOM PERIOD"
+    subtitle = spec.subtitle
+    if model.period_s != spec.period_s or model.alpha_deg != spec.alpha_deg or model.glitch_amp != spec.glitch_amp or model.zeta_deg != spec.zeta_deg:
+        subtitle = f"Spin {model.frequency_hz:.4g} Hz  |  observer {model.zeta_deg:g}°"
+    bw = d.textlength(badge, font=badge_font)
     avail = width - int(width * 0.018) - bw - 16 - sub_x - int(width * 0.015)
     sub_size = int(fs * 0.95)
-    while sub_size > 7 and d.textlength(spec.subtitle, font=_font("regular", sub_size)) > avail:
+    while sub_size > 7 and d.textlength(subtitle, font=_font("regular", sub_size)) > avail:
         sub_size -= 1
     d.text(
         (sub_x, int(head_h * 0.36) + (int(fs * 0.95) - sub_size) // 2),
-        spec.subtitle,
+        subtitle,
         font=_font("regular", sub_size),
         fill=MUTED,
     )
@@ -581,7 +595,7 @@ def render_panel(
         outline=(*spec.accent_rgb, 255),
         width=1,
     )
-    d.text((bx0 + 8, head_h * 0.29), spec.badge, font=badge_font, fill=spec.accent_rgb)
+    d.text((bx0 + 8, head_h * 0.29), badge, font=badge_font, fill=spec.accent_rgb)
     d.line([(0, head_h), (width, head_h)], fill=(*BORDER, 255), width=1)
 
     # HUD row
@@ -715,24 +729,39 @@ def render_demo_gif(
     seconds: float = 6.0,
 ) -> Path:
     """Animated showcase: rotating magnetospheres sweeping lighthouse beams."""
-    n_frames = round(seconds * fps)
-    per = n_frames / len(DEMO_ORDER)
-    frames: list[Image.Image] = []
-    for i in range(n_frames):
-        k = min(len(DEMO_ORDER) - 1, int(i / per))
-        pid = DEMO_ORDER[k]
-        local = (i - k * per) / per
-        frame = render_panel(pid, phase=float(local), width=width * 2, height=height * 2)
-        frame = frame.resize((width, height), Image.LANCZOS)
-        frames.append(frame.convert("P", palette=Image.ADAPTIVE, colors=128))
+    if not 1 <= fps <= 100 or not np.isfinite(seconds) or seconds <= 0:
+        raise ValueError("GIF duration must be positive and finite, fps must be in 1..100")
+    if min(width, height) <= 0 or max(width, height) > 65535:
+        raise ValueError("GIF dimensions must be in 1..65535")
+    if not np.isfinite(seconds * 100):
+        raise ValueError("GIF duration is too large")
+    count = round(seconds * fps)
+    if count < 1:
+        raise ValueError("duration is too short for a single frame at this rate")
+    ticks = round(seconds * 100)
     out = Path(out)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    frames[0].save(
-        out,
-        save_all=True,
-        append_images=frames[1:],
-        duration=round(1000 / fps),
-        loop=0,
-        optimize=True,
-    )
+    require_suffix(out, ".gif")
+
+    # Quantize cumulative boundaries, so the entire loop has one rounding
+    # error and each preset starts precisely at phase zero.
+    with staged(out) as pending:
+        target = pending[out]
+        with target.open("wb") as stream:
+            cuts = min(count, len(DEMO_ORDER))
+            for k, pid in enumerate(DEMO_ORDER[:cuts]):
+                first = k * count // cuts
+                end = (k + 1) * count // cuts
+                for i in range(first, end):
+                    phase = (i - first) / (end - first)
+                    frame = render_frame(pid, phase, width, height)
+                    indexed = frame.convert("P", palette=Image.Palette.ADAPTIVE, colors=128)
+                    if i == 0:
+                        header, _ = GifImagePlugin.getheader(indexed, info={"loop": 0})
+                        stream.writelines(header)
+                    start = (i * ticks + count // 2) // count
+                    stop = ((i + 1) * ticks + count // 2) // count
+                    stream.writelines(GifImagePlugin.getdata(
+                        indexed, duration=(stop - start) * 10, include_color_table=i > 0,
+                    ))
+            stream.write(b";")  # GIF trailer
     return out

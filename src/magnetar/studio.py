@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import io
 import json
+from decimal import Decimal
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from magnetar.physics import Overrides, telemetry
+from magnetar.physics import Overrides, telemetry, validate_phase
 from magnetar.presets import PRESET_ORDER, get_preset, list_presets
 from magnetar.renderer import render_frame
 
 SLIDERS = (
-    ("period", "Spin Period P (ms)", 1.0, 12000.0, 0.1),
+    ("period", "Spin Period P (ms)", 0.5, 12000.0, 0.0001),
     ("alpha", "Inclination \u03b1 (deg)", 0.0, 90.0, 1.0),
-    ("zeta", "Viewing Angle \u03b6 (deg)", 0.0, 180.0, 1.0),
+    ("zeta", "Viewing Angle \u03b6 (deg)", 0.0, 180.0, 0.1),
     ("glitch", "Glitch Amplitude \u0394\u03bd/\u03bd (\u00d710\u207b\u2076)", 0.0, 20.0, 0.1),
 )
 
@@ -23,7 +24,7 @@ SLIDERS = (
 def _defaults(preset_id: str) -> dict[str, float]:
     spec = get_preset(preset_id)
     return {
-        "period": round(spec.period_s * 1000.0, 4),
+        "period": spec.period_ms,
         "alpha": spec.alpha_deg,
         "zeta": spec.zeta_deg,
         "glitch": spec.glitch_amp * 1e6,
@@ -38,7 +39,7 @@ def build_studio_html() -> str:
     )
     defaults = {pid: _defaults(pid) for pid in PRESET_ORDER}
     sliders_html = "\n".join(
-        f'<label>{label} <strong id="v_{sid}"></strong></label>\n'
+        f'<label for="{sid}">{label} <strong id="v_{sid}"></strong></label>\n'
         f'<input id="{sid}" type="range" min="{lo}" max="{hi}" step="{st}" />'
         for sid, label, lo, hi, st in SLIDERS
     )
@@ -50,6 +51,7 @@ def build_studio_html() -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>magnetar studio</title>
 <style>
+:root { color-scheme: dark; }
   :root { --bg:#03050c; --panel:#080b16; --border:#223050; --text:#e8f0ff; --muted:#8094b8; --accent:#50e1ff; --vio:#b482ff; }
   * { box-sizing: border-box; }
   body { margin:0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--bg); color: var(--text); }
@@ -66,12 +68,22 @@ def build_studio_html() -> str:
   .row { display:flex; gap:8px; }
   button, a.btn { margin-top:14px; flex:1; text-align:center; padding:9px; background:#0e1830; color: var(--accent); border:1px solid var(--accent); border-radius:6px; cursor:pointer; font-family:inherit; font-weight:bold; text-decoration:none; font-size:12px; }
   button:hover, a.btn:hover { background:#16264a; }
+  a.btn[aria-disabled=true] { opacity:0.55; cursor:default; }
   .preview img { width:100%; border-radius:8px; border:1px solid var(--border); display:block; background:#000; }
   .metrics { display:grid; grid-template-columns: repeat(6, 1fr); gap:10px; margin-top:12px; }
   .card { background:#060914; border:1px solid var(--border); border-radius:6px; padding:10px; }
   .card .k { font-size:10px; color: var(--muted); }
   .card .v { font-size:15px; font-weight:bold; margin-top:4px; }
   #status { font-size:11px; color: var(--muted); margin-top:10px; }
+
+@media (max-width: 1100px) {
+  header { flex-wrap: wrap; gap: 8px; padding: 14px; }
+  main { grid-template-columns: minmax(0, 1fr); padding: 12px; gap: 12px; }
+  main > *, label, input, select { min-width: 0; }
+  .metrics { grid-template-columns: repeat(auto-fit, minmax(min(138px, 100%), 1fr)); }
+  .card { overflow-wrap: anywhere; }
+  .row { flex-wrap: wrap; }
+}
 </style>
 </head>
 <body>
@@ -88,15 +100,15 @@ def build_studio_html() -> str:
     """
         + sliders_html
         + """
-    <label>Phase <strong id="v_phase"></strong></label>
-    <input id="phase" type="range" min="0" max="1" step="0.01" value="0" />
+    <label for="phase">Phase <strong id="v_phase"></strong></label>
+    <input id="phase" type="range" min="0" max="1" step="0.001" value="0" />
     <div class="row">
       <button id="playBtn">Play</button>
       <button id="resetBtn">Reset</button>
     </div>
     <div class="row">
-      <a class="btn" id="pngBtn" download="magnetar.png">Export PNG</a>
-      <a class="btn" id="jsonBtn" download="magnetar.json">Export JSON</a>
+      <a class="btn" id="pngBtn" aria-disabled="true" download="magnetar.png">Export PNG</a>
+      <a class="btn" id="jsonBtn" aria-disabled="true" download="magnetar.json">Export JSON</a>
     </div>
     <div id="status">ready</div>
   </section>
@@ -121,58 +133,97 @@ function query() {
 function labels() {
   for (const id of ids) {
     const v = Number(document.getElementById(id).value);
-    document.getElementById("v_" + id).textContent = id === "period" ? v.toFixed(2) : (id === "glitch" ? v.toFixed(1) : v.toFixed(0));
+    document.getElementById("v_" + id).textContent = id === "period" ? v.toFixed(4) : v.toFixed(1);
   }
-  document.getElementById("v_phase").textContent = Number(document.getElementById("phase").value).toFixed(2);
+  document.getElementById("v_phase").textContent = Number(document.getElementById("phase").value).toFixed(3);
 }
 function sci(x) { return Number(x).toExponential(2).replace("e+", "e"); }
-function refresh() {
+function exportLinks(qs) {
+  for (const [id, url] of [
+    ["pngBtn", "/api/render?" + qs + "&download=1"],
+    ["jsonBtn", "/api/telemetry?" + qs]
+  ]) {
+    const link = document.getElementById(id);
+    if (qs) link.href = url;
+    else link.removeAttribute("href");
+    link.setAttribute("aria-disabled", String(!qs));
+  }
+}
+function refresh(delay = 0) {
   labels();
   const my = ++seq;
-  document.getElementById("status").textContent = "computing...";
+  clearTimeout(timer);
+  exportLinks("");
+  document.getElementById("status").textContent = "Updating preview...";
   const qs = query();
-  const img = document.getElementById("view");
-  const next = new Image();
-  next.onload = function() { if (my === seq) { img.src = next.src; } };
-  next.src = "/api/render?" + qs;
-  document.getElementById("pngBtn").href = "/api/render?" + qs + "&download=1";
-  document.getElementById("jsonBtn").href = "/api/telemetry?" + qs;
-  fetch("/api/analyze?" + qs).then(r => r.json()).then(m => {
+  if (delay) timer = setTimeout(() => loadFrame(qs, my), delay);
+  else loadFrame(qs, my);
+}
+async function loadFrame(qs, my) {
+  try {
+    const frame = new Promise((resolve, reject) => {
+      const next = new Image();
+      next.onload = () => resolve(next);
+      next.onerror = reject;
+      next.src = "/api/render?" + qs;
+    });
+    const report = fetch("/api/analyze?" + qs).then(r => {
+      if (!r.ok) throw new Error("Telemetry unavailable");
+      return r.json();
+    });
+    const [image, m] = await Promise.all([frame, report]);
     if (my !== seq) return;
     const cards = [
-      ["PERIOD", m.period_ms.toFixed(m.period_ms < 10 ? 3 : 2) + " ms"],
+      ["PERIOD", String(m.period_ms) + " ms"],
       ["B SURFACE", sci(m.b_surface_gauss) + " G"],
       ["E DOT", sci(m.spin_down_luminosity_erg_s) + " erg/s"],
       ["R LC", m.light_cylinder_km.toFixed(1) + " km"],
       ["AGE", sci(m.characteristic_age_yr) + " yr"],
       ["PULSE PEAKS", String(m.pulse_peaks)]
     ];
+    const status = m.title + " | spin " + m.frequency_hz.toFixed(3) + " Hz | R_LC = " + m.light_cylinder_star_radii + " R*";
+    // Swap the already loaded image, cards and export targets together.
+    image.id = "view";
+    image.alt = m.title + " at phase " + m.phase;
+    document.getElementById("view").replaceWith(image);
     document.getElementById("metrics").innerHTML = cards.map(c => '<div class="card"><div class="k">' + c[0] + '</div><div class="v">' + c[1] + '</div></div>').join("");
-    document.getElementById("status").textContent = m.title + " | spin " + m.frequency_hz.toFixed(3) + " Hz | R_LC = " + m.light_cylinder_star_radii + " R*";
-  });
+    document.getElementById("status").textContent = status;
+    exportLinks(qs);
+    if (playing) timer = setTimeout(advance, 100);
+  } catch {
+    if (my !== seq) return;
+    pause();
+    document.getElementById("status").textContent = "Preview update failed. Change a setting or reset to retry.";
+  }
+}
+function pause() {
+  playing = false;
+  clearTimeout(timer);
+  document.getElementById("playBtn").textContent = "Play";
 }
 function applyPresetDefaults() {
+  pause();
+  document.getElementById("phase").value = 0;
   const d = DEFAULTS[document.getElementById("preset").value];
   for (const id of ids) document.getElementById(id).value = d[id];
   refresh();
 }
+function advance() {
+  const p = document.getElementById("phase");
+  p.value = ((Number(p.value) + 0.025) % 1.0).toFixed(3);
+  refresh();
+}
 document.getElementById("preset").addEventListener("change", applyPresetDefaults);
 document.getElementById("resetBtn").addEventListener("click", applyPresetDefaults);
-for (const id of ids) document.getElementById(id).addEventListener("input", function() { labels(); clearTimeout(timer); timer = setTimeout(refresh, 250); });
-document.getElementById("phase").addEventListener("input", function() {
-  labels();
-  const qs = query();
-  document.getElementById("view").src = "/api/render?" + qs;
-  document.getElementById("pngBtn").href = "/api/render?" + qs + "&download=1";
+for (const id of [...ids, "phase"]) document.getElementById(id).addEventListener("input", () => {
+  pause();
+  refresh(150);
 });
 document.getElementById("playBtn").addEventListener("click", function() {
-  if (playing) { clearInterval(playing); playing = null; this.textContent = "Play"; return; }
+  if (playing) { pause(); return; }
   this.textContent = "Pause";
-  playing = setInterval(function() {
-    const p = document.getElementById("phase");
-    p.value = ((Number(p.value) + 0.025) % 1.0).toFixed(3);
-    p.dispatchEvent(new Event("input"));
-  }, 150);
+  playing = true;
+  advance();
 });
 applyPresetDefaults();
 </script>
@@ -184,10 +235,7 @@ applyPresetDefaults();
 
 def _num(qs: dict[str, list[str]], key: str) -> float | None:
     if qs.get(key):
-        try:
-            return float(qs[key][0])
-        except ValueError:
-            return None
+        return float(qs[key][0])
     return None
 
 
@@ -203,9 +251,11 @@ def parse_params(qs: dict[str, list[str]]) -> tuple[str, float, Overrides]:
         period_ms=_num(qs, "period"),
         alpha_deg=_num(qs, "alpha"),
         zeta_deg=_num(qs, "zeta"),
-        glitch_amp=None if glitch is None else glitch * 1e-6,
+        # Translate the decimal slider value to the same float as CLI e-6
+        # notation, avoiding an extra binary rounding for values such as 5.
+        glitch_amp=None if glitch is None else float(Decimal(str(glitch)).scaleb(-6)),
     )
-    return preset, phase, ov
+    return preset, validate_phase(phase), ov
 
 
 def make_handler() -> type[BaseHTTPRequestHandler]:
@@ -232,24 +282,23 @@ def make_handler() -> type[BaseHTTPRequestHandler]:
                 self._send(html_bytes, "text/html; charset=utf-8")
                 return
 
-            if parsed.path == "/api/analyze":
-                preset, _, ov = parse_params(qs)
-                self._send(json.dumps(telemetry(preset, ov)).encode("utf-8"), "application/json")
-                return
-
-            if parsed.path == "/api/render":
-                preset, phase, ov = parse_params(qs)
-                img = render_frame(preset, phase=phase, width=960, height=540, overrides=ov)
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                name = f"magnetar-{preset}.png" if "download" in qs else None
-                self._send(buf.getvalue(), "image/png", name)
-                return
-
-            if parsed.path == "/api/telemetry":
-                preset, _, ov = parse_params(qs)
-                body = json.dumps(telemetry(preset, ov), indent=2).encode("utf-8")
-                self._send(body, "application/json", f"magnetar-{preset}.json")
+            if parsed.path in ("/api/analyze", "/api/telemetry", "/api/render"):
+                try:
+                    preset, phase, ov = parse_params(qs)
+                    data = telemetry(preset, ov, phase=phase)
+                except ValueError as exc:
+                    self.send_error(HTTPStatus.BAD_REQUEST, str(exc))
+                    return
+                if parsed.path == "/api/render":
+                    img = render_frame(preset, phase=phase, width=960, height=540, overrides=ov)
+                    buf = io.BytesIO()
+                    img.save(buf, format="PNG")
+                    name = f"magnetar-{preset}.png" if "download" in qs else None
+                    self._send(buf.getvalue(), "image/png", name)
+                else:
+                    body = (json.dumps(data, indent=2, allow_nan=False) + "\n").encode("utf-8")
+                    name = f"magnetar-{preset}.json" if parsed.path == "/api/telemetry" else None
+                    self._send(body, "application/json", name)
                 return
 
             self.send_error(HTTPStatus.NOT_FOUND)

@@ -30,6 +30,11 @@ class PresetSpec:
     beam_rgb: tuple[int, int, int] = (150, 235, 255)
     accent_rgb: tuple[int, int, int] = (90, 230, 255)
 
+    @property
+    def period_ms(self) -> float:
+        """Preset period at the precision used by the Studio control."""
+        return round(self.period_s * 1000.0, 4)
+
 
 PRESETS: dict[str, PresetSpec] = {
     "crab-pulsar": PresetSpec(

@@ -6,6 +6,7 @@ import argparse
 import json
 from pathlib import Path
 
+from magnetar._delivery import require_suffix, staged
 from magnetar.physics import Overrides, telemetry
 from magnetar.presets import PRESET_ORDER, list_presets
 from magnetar.renderer import render_demo_gif, render_frame, render_proof_sheet
@@ -14,6 +15,7 @@ from magnetar.studio import serve_studio
 
 def _add_override_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--preset", default="crab-pulsar", choices=PRESET_ORDER, help="Preset ID")
+    p.add_argument("--phase", type=float, default=0.0, help="Animation phase in [0, 1]")
     p.add_argument("--period", type=float, default=None, help="Spin period override in ms")
     p.add_argument("--alpha", type=float, default=None, help="Magnetic inclination alpha (deg)")
     p.add_argument("--zeta", type=float, default=None, help="Viewing angle zeta (deg)")
@@ -48,7 +50,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_ren.add_argument("--out", default="magnetar.png", help="Output PNG path")
     p_ren.add_argument("--width", type=int, default=960, help="Image width in pixels")
     p_ren.add_argument("--height", type=int, default=540, help="Image height in pixels")
-    p_ren.add_argument("--phase", type=float, default=0.0, help="Animation phase in [0, 1]")
     p_ren.add_argument("--json", default=None, help="Optional path to write telemetry JSON")
 
     p_sh = sub.add_parser("sheet", help="Render the 3x2 6-preset proof sheet")
@@ -73,43 +74,61 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    try:
+        return _run(args, parser)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
+
+def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.command == "list":
         for spec in list_presets():
             print(f"{spec.preset_id:22s}  {spec.title:28s}  {spec.subtitle}")
         return 0
 
-    if args.command == "analyze":
-        print(json.dumps(telemetry(args.preset, _overrides_from_args(args)), indent=2))
-        return 0
-
-    if args.command == "render":
-        ov = _overrides_from_args(args)
-        img = render_frame(
-            args.preset, phase=args.phase, width=args.width, height=args.height, overrides=ov
-        )
+    if args.command in ("analyze", "render"):
+        try:
+            ov = _overrides_from_args(args)
+            data = telemetry(args.preset, ov, phase=args.phase)
+            payload = json.dumps(data, indent=2, allow_nan=False)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.command == "analyze":
+            print(payload)
+            return 0
+        if args.width <= 0 or args.height <= 0:
+            parser.error("frame dimensions must be positive")
         out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        img.save(out)
+        report = Path(args.json) if args.json is not None else None
+        require_suffix(out, ".png")
+        if report is not None:
+            require_suffix(report, ".json")
+        with staged(out, report) as files:
+            img = render_frame(
+                args.preset, phase=args.phase, width=args.width, height=args.height, overrides=ov
+            )
+            img.save(files[out], format="PNG")
+            if report is not None:
+                files[report].write_text(payload + "\n", encoding="utf-8")
         print(f"wrote {out}")
-        if args.json:
-            jp = Path(args.json)
-            jp.parent.mkdir(parents=True, exist_ok=True)
-            jp.write_text(json.dumps(telemetry(args.preset, ov), indent=2))
-            print(f"wrote {jp}")
+        if report is not None:
+            print(f"wrote {report}")
         return 0
 
     if args.command == "sheet":
         out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        render_proof_sheet(args.width, args.height).save(out)
+        with staged(out) as files:
+            render_proof_sheet(args.width, args.height).save(files[out])
         print(f"wrote {out}")
         return 0
 
     if args.command == "demo":
-        out = render_demo_gif(
-            args.out, width=args.width, height=args.height, fps=args.fps, seconds=args.seconds
-        )
+        try:
+            out = render_demo_gif(
+                args.out, width=args.width, height=args.height, fps=args.fps, seconds=args.seconds
+            )
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
         print(f"wrote {out}")
         return 0
 
